@@ -119,7 +119,8 @@ public/        … 静的ファイル（PWA 用アイコンは未整備あり）
 段階的に直していく予定の主な点です。
 
 - [x] README / 開発ルール整備（本ファイル・`AGENTS.md`）
-- [ ] `OrchestraCanvas.tsx` の分割と `hooks/` の本接続
+- [x] `OrchestraCanvas` の第1段階分割（geometry / export / pan-zoom / selection / long-press）
+- [ ] `OrchestraCanvas` の描画・席ドラッグのさらなる分割
 - [ ] JSON 読み込み失敗時の分かりやすいエラー表示
 - [ ] ホール図面など大きなデータの容量対策
 - [ ] PWA アイコンの追加

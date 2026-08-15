@@ -26,7 +26,7 @@
    `SeatConfig.angleOffsetDeg` は deprecated。新規は `rotation` を使う。
 
 4. **巨大ファイルを無計画に増やさない**  
-   `components/OrchestraCanvas.tsx` は約 2000 行で入力・描画・エクスポートが同居している。  
+   `components/OrchestraCanvas.tsx` はまだ大きい（描画・席ドラッグ中心）。  
    新機能は可能なら別モジュール／既存 `hooks/` へ切り出してから繋ぐ。
 
 5. **UI 文言は日本語**を既存に合わせる。不要な英語コメントや装飾を増やさない。
@@ -40,12 +40,23 @@
 | パス | 役割 |
 |------|------|
 | `app/` | ルート。`page.tsx` が `dashboard` / `setup` / `editor` の段階切替 |
-| `components/` | 画面部品。編集の中心は `OrchestraCanvas.tsx` |
+| `components/OrchestraCanvas.tsx` | 編集画面のオーケストレーション（パネル配線・席ドラッグ・描画） |
+| `lib/canvas-geometry.ts` | スナップ・`clampView`・境界投影などの純関数 |
+| `lib/canvas-export.ts` | PNG / SVG / PDF 書き出し |
 | `lib/orchestra-config.ts` | 型・デフォルト・localStorage CRUD・範囲外判定 |
 | `lib/canvas-constants.ts` | viewBox・中心・指揮台など定数 |
 | `lib/hall-plan-utils.ts` | ホール図面（画像/PDF→data URL）。クライアント専用 |
 | `components/Templates.ts` | 配置テンプレート生成 |
-| `hooks/` | パンズーム・範囲選択・長押しなど（**現状キャンバスから未 import のものあり**） |
+| `hooks/useOrchestraPanZoom.ts` | パン／ズーム／ピンチ（ステージ bounds 対応） |
+| `hooks/useSeatSelection.ts` | 矩形範囲選択・クリック選択ヘルパー |
+| `hooks/useLongPressTooltip.ts` | 長押しツールチップ（タッチ） |
+
+### キャンバス操作
+
+- パン／ズームは `useOrchestraPanZoom`（旧 `useViewBoxPanZoom` は互換 re-export）
+- 範囲選択は `useSeatSelection`（Shift+背景ドラッグは Canvas 側で開始）
+- 長押しツールチップは `useLongPressTooltip`
+- 席／指揮台ドラッグと SVG 描画はまだ `OrchestraCanvas.tsx` 内（次の分割候補）
 
 ---
 
@@ -87,13 +98,13 @@ editor の「戻る」→ 現状は setup（dashboard ではない）※既知�
 
 ### キャンバス操作
 
-- 現状の実装本体は `OrchestraCanvas.tsx`
-- `hooks/useViewBoxPanZoom.ts` / `useSeatSelection.ts` / `useLongPressTooltip.ts` は抽出済みだが未接続。繋ぐときは Canvas 内の重複実装を置き換える形が望ましい
+- 現状の実装本体は `OrchestraCanvas.tsx`（描画・席ドラッグ）
+- パン／ズーム・範囲選択・長押しは hooks に切り出し済み
 
 ### PDF / 図面
 
 - 読込: `lib/hall-plan-utils.ts`（pdfjs は **動的 import**。トップレベル import で DOM 依存をサーバー評価させない）
-- 書き出し PDF: `OrchestraCanvas` + jspdf
+- 書き出し: `lib/canvas-export.ts` + jspdf
 
 ---
 
@@ -108,13 +119,11 @@ editor の「戻る」→ 現状は setup（dashboard ではない）※既知�
 
 ## 既知の負債（計画的に直す）
 
-優先の目安（詳細は README の「既知の制限」）:
-
 1. README / 本ファイルの維持
-2. `OrchestraCanvas` 分割 + hooks 接続
+2. `OrchestraCanvas` の描画・席ドラッグのさらなる分割
 3. スキーマ検証（Zod 等）と import エラー表示
 4. 大きな hallPlan の保存先見直し（IndexedDB 等）
-5. 未使用依存・欠落 PWA アイコン・`FUTURE_TASKS.md` の操作パネル
+5. 欠落 PWA アイコン・`FUTURE_TASKS.md` の操作パネル
 
 ---
 

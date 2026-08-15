@@ -15,6 +15,19 @@ import {
 import type { OrchestraConfig, SeatConfig } from "@/lib/orchestra-config";
 import type { StringRadiiConfig } from "@/lib/orchestra-config";
 import { getWindLinesY, getStringRadiiList, DEFAULT_STAGE_CONFIG, isSeatOutOfBounds } from "@/lib/orchestra-config";
+import {
+  GUIDE_CENTER_X,
+  GUIDE_CENTER_Y,
+  STRING_PART_NAMES,
+  UNIT_DISTANCE,
+  STAND_INWARD_OFFSET,
+  standAngleDeg,
+  snapSeatPositionToGuides,
+} from "@/lib/canvas-geometry";
+import { exportCanvasPng, exportCanvasSvg, exportCanvasPdf } from "@/lib/canvas-export";
+import { useOrchestraPanZoom } from "@/hooks/useOrchestraPanZoom";
+import { useSeatSelection } from "@/hooks/useSeatSelection";
+import { useLongPressTooltip } from "@/hooks/useLongPressTooltip";
 import SidePanel from "@/components/SidePanel";
 import PanelTabHeader, { type PanelTab } from "@/components/PanelTabHeader";
 import RightPanelSeatsTab from "@/components/RightPanelSeatsTab";
@@ -37,154 +50,6 @@ import {
   TIMPANI_DEFAULT_RADII,
   buildTimpaniLayerSeats,
 } from "@/components/Templates";
-
-const GUIDE_CENTER_X = 50;
-const GUIDE_CENTER_Y = 83;
-const BOUNDARY_Y_GUIDE = 38;
-
-/** 弦楽器パート（焦点を向く対象） */
-const STRING_PART_NAMES = ["Vn1", "Vn2", "Va", "Vc"];
-
-/** 譜面台用: 座標 (x, y) から指揮台 (50, 83) を向くための角度（0〜360） */
-function standAngleDeg(x: number, y: number): number {
-  const rad = Math.atan2(ORCHESTRA_GLOBAL_CONFIG.conductorOrigin.y - y, ORCHESTRA_GLOBAL_CONFIG.conductorOrigin.x - x);
-  const deg = (rad * 180) / Math.PI - 90;
-  return ((deg % 360) + 360) % 360;
-}
-
-/** 1列目 1番と2番の円周上の弧の長さ（r=25）。Standard Pult Distance = 全プルト間隔の基準。 */
-const STANDARD_PULT_DISTANCE = (() => {
-  const r1 = 25;
-  const yEnd = 82;
-  const dx = Math.sqrt(r1 * r1 - (yEnd - GUIDE_CENTER_Y) * (yEnd - GUIDE_CENTER_Y));
-  const thetaLeft = Math.atan2(yEnd - GUIDE_CENTER_Y, -dx);
-  const thetaRight = Math.atan2(yEnd - GUIDE_CENTER_Y, dx);
-  return r1 * (thetaRight - thetaLeft) / 7;
-})();
-/** 後方互換・プルトセット用 */
-const UNIT_DISTANCE = STANDARD_PULT_DISTANCE;
-
-/** 1点を y=38 以上に収める。円の上半分（舞台奥）の弧上ならそのまま、はみ出す場合は y=38 の弦上に投影 */
-function clampToBoundary(cx: number, cy: number, r: number, x: number, y: number): { x: number; y: number } {
-  if (y >= BOUNDARY_Y_GUIDE) return { x, y };
-  const halfChord = Math.sqrt(Math.max(0, r * r - (BOUNDARY_Y_GUIDE - cy) * (BOUNDARY_Y_GUIDE - cy)));
-  const xMin = cx - halfChord;
-  const xMax = cx + halfChord;
-  return { x: Math.max(xMin, Math.min(xMax, x)), y: BOUNDARY_Y_GUIDE };
-}
-
-/** ガイドへの吸着が有効になる距離（この範囲内のときだけスナップ。微弱＝約1） */
-const SNAP_THRESHOLD = 1;
-
-/** 椅子ドラッグ確定時: スナップONかつガイドから SNAP_THRESHOLD 以内のときだけ弦ガイド(半円) or 管ガイド(水平線) に吸着する */
-function snapSeatPositionToGuides(
-  seat: SeatConfig,
-  pos: { x: number; y: number },
-  opts: {
-    guideCenterX: number;
-    guideCenterY: number;
-    arcRadii: number[];
-    windLinesY: number[];
-    clipY: number;
-  }
-): { x: number; y: number } {
-  const { guideCenterX, guideCenterY, arcRadii, windLinesY } = opts;
-  const id = typeof seat.id === "string" ? seat.id : String(seat.id);
-
-  if (id.startsWith("wind-")) {
-    if (windLinesY.length === 0) return pos;
-    let best = windLinesY[0];
-    for (const y of windLinesY) {
-      if (Math.abs(y - pos.y) < Math.abs(best - pos.y)) best = y;
-    }
-    if (Math.abs(best - pos.y) > SNAP_THRESHOLD) return pos;
-    return { x: pos.x, y: best };
-  }
-
-  if (seat.type === "stand") return pos;
-
-  if (arcRadii.length === 0) return pos;
-  const d = Math.hypot(pos.x - guideCenterX, pos.y - guideCenterY);
-  let r = arcRadii[0];
-  for (const rr of arcRadii) {
-    if (Math.abs(rr - d) < Math.abs(r - d)) r = rr;
-  }
-    let x: number;
-    let y: number;
-  if (d < 1e-6) {
-    x = guideCenterX + r;
-    y = guideCenterY;
-          } else {
-    x = guideCenterX + (r * (pos.x - guideCenterX)) / d;
-    y = guideCenterY + (r * (pos.y - guideCenterY)) / d;
-  }
-  const snapped = clampToBoundary(guideCenterX, guideCenterY, r, x, y);
-  if (Math.hypot(snapped.x - pos.x, snapped.y - pos.y) > SNAP_THRESHOLD) return pos;
-  return snapped;
-}
-
-/** 指揮台方向へのオフセット係数（譜面台をペア中点から内側にずらす） */
-const STAND_INWARD_OFFSET = 0.28;
-/** 単独脚用（譜面台を椅子に近づける） */
-const STAND_INWARD_OFFSET_SINGLE = 0.12;
-
-/** 水平線 y と半円（中心 cx,cy 半径 r）の交点の弦の半幅。y は cy-r < y < cy+r であること。 */
-function chordHalfWidthAtY(cx: number, cy: number, r: number, y: number): number {
-  const d = (y - cy) ** 2;
-  const halfSq = r * r - d;
-  return halfSq > 0 ? Math.sqrt(halfSq) : 0;
-}
-
-
-/** 可動範囲: ステージ（＋マージン）の矩形が常に収まるように viewBox をクランプ */
-function clampView(
-  viewX: number,
-  viewY: number,
-  viewW: number,
-  viewH: number,
-  bounds?: { minX: number; maxX: number; minY: number; maxY: number }
-): { viewX: number; viewY: number; viewW: number; viewH: number } {
-  const w = VIEWBOX.width;
-  const h = VIEWBOX.height;
-  const minW = 26;
-  // ステージの横幅・奥行きの両方が必ず収まるようにするための「最大ズームアウト幅」
-  let maxW: number;
-  if (bounds) {
-    const boundsWidth = bounds.maxX - bounds.minX;
-    const boundsHeight = bounds.maxY - bounds.minY;
-    // 横幅を収めるのに必要な viewW と、縦高さを収めるのに必要な viewW の大きい方を採用
-    const requiredForWidth = boundsWidth;
-    const requiredForHeight = (boundsHeight * w) / h;
-    maxW = Math.max(requiredForWidth, requiredForHeight);
-  } else {
-  const maxViewH = VIEWBOX_MAX_Y - VIEWBOX_MIN_Y;
-    maxW = (maxViewH * w) / h;
-  }
-  const clampedW = Math.max(minW, Math.min(maxW, viewW));
-  const clampedH = clampedW * (h / w);
-  const minX = bounds?.minX ?? VIEWBOX_MIN_X;
-  const maxX = (bounds?.maxX ?? VIEWBOX_MAX_X) - clampedW;
-  const minY = bounds?.minY ?? VIEWBOX_MIN_Y;
-  const maxY = (bounds?.maxY ?? VIEWBOX_MAX_Y) - clampedH;
-  let nextX = Math.max(minX, Math.min(maxX, viewX));
-  // 幅・奥行きの両方が画面内に完全に収まっているときのみ横スクロールをロック
-  if (bounds) {
-    const boundsWidth = bounds.maxX - bounds.minX;
-    const boundsHeight = bounds.maxY - bounds.minY;
-    const fullyCoversBounds =
-      clampedW >= boundsWidth - 1e-6 && clampedH >= boundsHeight - 1e-6;
-    if (fullyCoversBounds && Math.abs(clampedW - maxW) < 1e-6) {
-      const center = bounds.minX + boundsWidth / 2;
-      nextX = center - clampedW / 2;
-    }
-  }
-  return {
-    viewX: nextX,
-    viewY: Math.max(minY, Math.min(maxY, viewY)),
-    viewW: clampedW,
-    viewH: clampedH,
-  };
-}
 
 export interface OrchestraCanvasProps {
   config: OrchestraConfig;
@@ -245,27 +110,51 @@ export default function OrchestraCanvas({
   }, [stageConfig.width, stageConfig.depth, stageXMin, stageYMin, hallPlan, hallPlanX, hallPlanY, hallPlanW, hallPlanH]);
   const [conductor, setConductor] = useState<{ x: number; y: number } | null>(configConductor);
   const [isConductorDragging, setIsConductorDragging] = useState(false);
-  const [isPanning, setIsPanning] = useState(false);
   const stageMarginX = 10;
   // Y方向のマージンは非対称にして、指揮者の後ろ側（yが大きい方向）は広げすぎない
   const stageMarginYFront = 20; // 客席側（yが小さい方向）に広げる余白
   const stageMarginYBack = 4;   // 指揮者の後ろ側（yが大きい方向）の余白は控えめに
-  const viewBounds = stageBoundsEnabled
-    ? {
-        minX: stageXMin - stageMarginX,
-        maxX: stageXMax + stageMarginX,
-        minY: stageYMin - stageMarginYFront,
-        maxY: stageYMax + stageMarginYBack,
-      }
-    : undefined;
-  const [viewState, setViewState] = useState(() =>
-    clampView(0, VIEWBOX_MIN_Y, VIEWBOX.width, VIEWBOX.height, viewBounds)
+  const viewBounds = useMemo(
+    () =>
+      stageBoundsEnabled
+        ? {
+            minX: stageXMin - stageMarginX,
+            maxX: stageXMax + stageMarginX,
+            minY: stageYMin - stageMarginYFront,
+            maxY: stageYMax + stageMarginYBack,
+          }
+        : undefined,
+    [stageBoundsEnabled, stageXMin, stageXMax, stageYMin, stageYMax]
   );
-  const viewStateRef = useRef(viewState);
-  const panStartRef = useRef<{ startSvgX: number; startSvgY: number; viewX: number; viewY: number } | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const {
+    viewState,
+    isPanning,
+    beginPan,
+    endPan,
+    applyPanDelta,
+    zoomByFactor,
+  } = useOrchestraPanZoom(svgRef, {
+    viewBounds,
+    interactionEnabled: !hallPlanEditMode,
+  });
+  const {
+    selectedSeatIds,
+    setSelectedSeatIds,
+    selectionRect,
+    startRangeSelection,
+    updateRangeSelection,
+    endRangeSelection,
+    updateSelectionOnSeatClick,
+    clearSelection,
+  } = useSeatSelection(svgRef, seats);
+  const {
+    longPressTooltip,
+    startLongPress,
+    onMove: onLongPressMove,
+    onUp: onLongPressUp,
+  } = useLongPressTooltip();
   const [selectedSeatId, setSelectedSeatId] = useState<string | null>(null);
-  const [selectedSeatIds, setSelectedSeatIds] = useState<string[]>([]);
   const [selectedIsAutoStand, setSelectedIsAutoStand] = useState(false);
   const [isSeatDragging, setIsSeatDragging] = useState(false);
   const seatDragRef = useRef<{
@@ -279,18 +168,7 @@ export default function OrchestraCanvas({
   } | null>(null);
   const playerNameInputRef = useRef<HTMLInputElement>(null);
   const [isPanelOpen, setIsPanelOpen] = useState(true);
-  const [selectionRect, setSelectionRect] = useState<{
-    x1: number;
-    y1: number;
-    x2: number;
-    y2: number;
-  } | null>(null);
-  const selectionStartRef = useRef<{ x: number; y: number } | null>(null);
   const [clipboardSeats, setClipboardSeats] = useState<SeatConfig[] | null>(null);
-  const pinchRef = useRef<{
-    initialDistance: number;
-    initialView: { viewX: number; viewY: number; viewW: number; viewH: number };
-  } | null>(null);
   const [dragOverlay, setDragOverlay] = useState<Map<string, { x: number; y: number }> | null>(null);
   const [activeTab, setActiveTab] = useState<PanelTab>("seats");
   const conductorDragRef = useRef<{
@@ -533,6 +411,15 @@ export default function OrchestraCanvas({
     (e: React.PointerEvent<SVGRectElement>) => {
       if (hallPlanEditMode) return;
       if (isConductorDragging || isSeatDragging) return;
+      if (e.shiftKey) {
+        setSelectedSeatId(null);
+        clearSelection();
+        startRangeSelection(e.clientX, e.clientY);
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      setSelectedSeatId(null);
+      clearSelection();
       const svg = svgRef.current;
       if (!svg) return;
       const ctm = svg.getScreenCTM()?.inverse();
@@ -541,56 +428,32 @@ export default function OrchestraCanvas({
       pt.x = e.clientX;
       pt.y = e.clientY;
       const svgPt = pt.matrixTransform(ctm);
-      if (e.shiftKey) {
-        // 範囲選択モード（Shift+ドラッグ）
-      setSelectedSeatId(null);
-        setSelectedSeatIds([]);
-        selectionStartRef.current = { x: svgPt.x, y: svgPt.y };
-        setSelectionRect({ x1: svgPt.x, y1: svgPt.y, x2: svgPt.x, y2: svgPt.y });
-        e.currentTarget.setPointerCapture(e.pointerId);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      beginPan(svgPt.x, svgPt.y, viewState);
+    },
+    [
+      hallPlanEditMode,
+      isConductorDragging,
+      isSeatDragging,
+      clearSelection,
+      startRangeSelection,
+      beginPan,
+      viewState,
+    ]
+  );
+  const handlePanPointerUp = useCallback(
+    (e: React.PointerEvent<SVGRectElement>) => {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+      if (selectionRect) {
+        const ids = endRangeSelection();
+        setSelectedSeatId(ids[0] ?? null);
+        endPan();
         return;
       }
-      setSelectedSeatId(null);
-      setSelectedSeatIds([]);
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setIsPanning(true);
-      panStartRef.current = {
-        startSvgX: svgPt.x,
-        startSvgY: svgPt.y,
-        viewX: viewState.viewX,
-        viewY: viewState.viewY,
-      };
+      endPan();
     },
-    [hallPlanEditMode, isConductorDragging, isSeatDragging, viewState.viewX, viewState.viewY]
+    [selectionRect, endRangeSelection, endPan]
   );
-  const handlePanPointerUp = useCallback((e: React.PointerEvent<SVGRectElement>) => {
-    e.currentTarget.releasePointerCapture(e.pointerId);
-    // 範囲選択の終了処理
-    if (selectionStartRef.current && selectionRect) {
-      const { x1, y1, x2, y2 } = selectionRect;
-      const minX = Math.min(x1, x2);
-      const maxX = Math.max(x1, x2);
-      const minY = Math.min(y1, y2);
-      const maxY = Math.max(y1, y2);
-      const ids = [
-        ...config.seats
-          .filter((s) => {
-            if (typeof s.id === "string" && s.id.startsWith("auto-stand-")) return false;
-            return s.x >= minX && s.x <= maxX && s.y >= minY && s.y <= maxY;
-          })
-          .map((s) => s.id),
-      ];
-      selectionStartRef.current = null;
-      setSelectionRect(null);
-      setSelectedSeatIds(ids);
-      setSelectedSeatId(ids[0] ?? null);
-    setIsPanning(false);
-    panStartRef.current = null;
-      return;
-    }
-    setIsPanning(false);
-    panStartRef.current = null;
-  }, [config.seats, selectionRect]);
   const handlePanPointerMove = useCallback(
     (e: React.PointerEvent<SVGRectElement>) => {
       const svg = svgRef.current;
@@ -602,7 +465,6 @@ export default function OrchestraCanvas({
       pt.y = e.clientY;
       const svgPt = pt.matrixTransform(ctm);
 
-      // 椅子ドラッグ中であれば、背景ではなくドラッグ処理を優先
       if (seatDragRef.current) {
         const dx = svgPt.x - seatDragRef.current.startSvgX;
         const dy = svgPt.y - seatDragRef.current.startSvgY;
@@ -621,133 +483,15 @@ export default function OrchestraCanvas({
         return;
       }
 
-      // 範囲選択中なら選択矩形を更新
-      if (selectionStartRef.current && selectionRect) {
-        setSelectionRect({
-          x1: selectionStartRef.current.x,
-          y1: selectionStartRef.current.y,
-          x2: svgPt.x,
-          y2: svgPt.y,
-        });
+      if (selectionRect) {
+        updateRangeSelection(e.clientX, e.clientY);
         return;
       }
 
-      if (!isPanning || !panStartRef.current) return;
-      const dx = svgPt.x - panStartRef.current.startSvgX;
-      const dy = svgPt.y - panStartRef.current.startSvgY;
-      const next = clampView(
-        panStartRef.current.viewX - dx,
-        panStartRef.current.viewY - dy,
-        viewState.viewW,
-        viewState.viewH,
-        viewBounds
-      );
-      setViewState(next);
+      if (!isPanning) return;
+      applyPanDelta(svgPt.x, svgPt.y);
     },
-    [isPanning, selectionRect, viewState.viewW, viewState.viewH, viewBounds]
-  );
-
-  const handleWheel = useCallback(
-    (e: WheelEvent) => {
-      if (hallPlanEditMode) return;
-      e.preventDefault();
-      setViewState((prev) => {
-        viewStateRef.current = prev;
-        const factor = e.deltaY > 0 ? 1.1 : 1 / 1.1;
-        const newW = prev.viewW * factor;
-        const newH = newW * (VIEWBOX.height / VIEWBOX.width);
-        const centerX = prev.viewX + prev.viewW / 2;
-        const centerY = prev.viewY + prev.viewH / 2;
-        const clampedNewW = Math.max(26, newW);
-        const clampedNewH = clampedNewW * (VIEWBOX.height / VIEWBOX.width);
-        const newX = centerX - clampedNewW / 2;
-        const newY = centerY - clampedNewH / 2;
-        return clampView(newX, newY, clampedNewW, clampedNewH, viewBounds);
-      });
-    },
-    [hallPlanEditMode, viewBounds]
-  );
-
-  useEffect(() => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    svg.addEventListener("wheel", handleWheel, { passive: false });
-    return () => svg.removeEventListener("wheel", handleWheel);
-  }, [handleWheel]);
-
-  // viewState の最新値を ref に保持（ピンチズーム開始時に参照）
-  useEffect(() => {
-    viewStateRef.current = viewState;
-  }, [viewState]);
-
-  // ピンチズーム（2本指）のサポート（iPad / モバイル）: TouchEvent ベース
-  useEffect(() => {
-    const svg = svgRef.current;
-    if (!svg) return;
-
-    const handleTouchStart = (e: TouchEvent) => {
-      if (hallPlanEditMode || e.touches.length !== 2) return;
-      e.preventDefault();
-      const [t1, t2] = [e.touches[0], e.touches[1]];
-      const dist = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY) || 1;
-      pinchRef.current = {
-        initialDistance: dist,
-        initialView: { ...viewStateRef.current },
-      };
-    };
-
-    const handleTouchMove = (e: TouchEvent) => {
-      if (hallPlanEditMode || !pinchRef.current || e.touches.length !== 2) return;
-      e.preventDefault();
-      const [t1, t2] = [e.touches[0], e.touches[1]];
-      const dist = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY) || 1;
-      const factor = pinchRef.current.initialDistance / dist;
-      const base = pinchRef.current.initialView;
-      const newW = base.viewW * factor;
-      const clampedNewW = Math.max(26, newW);
-      const clampedNewH = (clampedNewW * VIEWBOX.height) / VIEWBOX.width;
-      const centerX = base.viewX + base.viewW / 2;
-      const centerY = base.viewY + base.viewH / 2;
-      const newX = centerX - clampedNewW / 2;
-      const newY = centerY - clampedNewH / 2;
-      setViewState((prev) => {
-        return clampView(newX, newY, clampedNewW, clampedNewH, viewBounds);
-      });
-    };
-
-    const handleTouchEnd = () => {
-      if (!pinchRef.current) return;
-      pinchRef.current = null;
-    };
-
-    svg.addEventListener("touchstart", handleTouchStart, { passive: false });
-    svg.addEventListener("touchmove", handleTouchMove, { passive: false });
-    svg.addEventListener("touchend", handleTouchEnd);
-    svg.addEventListener("touchcancel", handleTouchEnd);
-
-    return () => {
-      svg.removeEventListener("touchstart", handleTouchStart);
-      svg.removeEventListener("touchmove", handleTouchMove);
-      svg.removeEventListener("touchend", handleTouchEnd);
-      svg.removeEventListener("touchcancel", handleTouchEnd);
-    };
-  }, [hallPlanEditMode, viewBounds]);
-
-  const zoomByFactor = useCallback(
-    (factor: number) => {
-      if (hallPlanEditMode) return;
-      setViewState((prev) => {
-        const newW = prev.viewW * factor;
-        const clampedNewW = Math.max(26, newW);
-        const clampedNewH = (clampedNewW * VIEWBOX.height) / VIEWBOX.width;
-        const centerX = prev.viewX + prev.viewW / 2;
-        const centerY = prev.viewY + prev.viewH / 2;
-        const newX = centerX - clampedNewW / 2;
-        const newY = centerY - clampedNewH / 2;
-        return clampView(newX, newY, clampedNewW, clampedNewH, viewBounds);
-      });
-    },
-    [hallPlanEditMode, viewBounds]
+    [isPanning, selectionRect, updateRangeSelection, applyPanDelta]
   );
 
   const handleHallPlanPointerDown = useCallback(
@@ -1110,21 +854,7 @@ export default function OrchestraCanvas({
       }
       e.stopPropagation();
       const isMulti = e.shiftKey || e.ctrlKey || e.metaKey;
-      let nextSelectedIds: string[];
-      if (isMulti) {
-        // 既存選択に対してトグル
-        nextSelectedIds = selectedSeatIds.includes(seat.id)
-          ? selectedSeatIds.filter((id) => id !== seat.id)
-          : [...selectedSeatIds, seat.id];
-      } else {
-        // すでに複数選択されていて、その中の1つをつかんだ場合は選択状態を維持してグループでドラッグ
-        if (selectedSeatIds.length > 0 && selectedSeatIds.includes(seat.id)) {
-          nextSelectedIds = selectedSeatIds;
-        } else {
-          // それ以外の場合は単一選択に切り替え
-          nextSelectedIds = [seat.id];
-        }
-      }
+      const nextSelectedIds = updateSelectionOnSeatClick(seat.id, isMulti);
       if (nextSelectedIds.length === 0) {
         setSelectedSeatId(null);
       } else {
@@ -1162,7 +892,7 @@ export default function OrchestraCanvas({
       // 初期オーバーレイは originPositions から生成
       setDragOverlay(originPositions.size > 0 ? new Map(originPositions) : null);
     },
-    [isPanelOpen, selectedSeatIds, config.seats]
+    [isPanelOpen, selectedSeatIds, config.seats, updateSelectionOnSeatClick]
   );
 
   // iPad / タッチ用: 椅子・譜面台のドラッグ（1本指）
@@ -1172,6 +902,7 @@ export default function OrchestraCanvas({
       e.preventDefault();
       const touch = e.touches[0];
       if (!touch) return;
+      startLongPress(seat, touch.clientX, touch.clientY);
       // タッチでは単一選択ドラッグを基本とし、既存の複数選択があればそれを維持
       let nextSelectedIds: string[];
       if (selectedSeatIds.length > 0 && selectedSeatIds.includes(seat.id)) {
@@ -1209,7 +940,7 @@ export default function OrchestraCanvas({
       };
       setDragOverlay(originPositions.size > 0 ? new Map(originPositions) : null);
     },
-    [isPanelOpen, selectedSeatIds, config.seats]
+    [isPanelOpen, selectedSeatIds, config.seats, startLongPress]
   );
 
   const handleSeatTouchMove = useCallback(
@@ -1217,6 +948,7 @@ export default function OrchestraCanvas({
       if (!seatDragRef.current) return;
       const touch = e.touches[0];
       if (!touch) return;
+      onLongPressMove(touch.clientX, touch.clientY);
       e.preventDefault();
       const svg = svgRef.current;
       if (!svg) return;
@@ -1240,12 +972,13 @@ export default function OrchestraCanvas({
       seatDragRef.current.lastSvgY = svgPt.y;
       setDragOverlay(nextOverlay);
     },
-    []
+    [onLongPressMove]
   );
 
   const handleSeatTouchEnd = useCallback(
     (e: React.TouchEvent<SVGGElement>) => {
       e.preventDefault();
+      onLongPressUp();
       const dragState = seatDragRef.current;
       setIsSeatDragging(false);
       seatDragRef.current = null;
@@ -1281,7 +1014,7 @@ export default function OrchestraCanvas({
         meta: { ...config.meta, updatedAt: new Date().toISOString() },
       });
     },
-    [config, dragOverlay, onConfigChange, guideCenterX, guideCenterY, arcRadii, windLinesY, stringGuideClipY]
+    [config, dragOverlay, onConfigChange, guideCenterX, guideCenterY, arcRadii, windLinesY, stringGuideClipY, onLongPressUp]
   );
 
   const handleSeatPointerMove = useCallback(
@@ -1361,103 +1094,28 @@ export default function OrchestraCanvas({
   const handleExportPng = useCallback(() => {
     const svg = svgRef.current;
     if (!svg) return;
-    const { exportMinX, exportMinY, exportW, exportH } = getExportBounds();
-    const outPxW = 4000;
-    const outPxH = Math.max(1, Math.round((outPxW / exportW) * exportH));
-    const clone = svg.cloneNode(true) as SVGElement;
-    clone.setAttribute("viewBox", `${exportMinX} ${exportMinY} ${exportW} ${exportH}`);
-    clone.removeAttribute("style");
-    clone.setAttribute("width", String(outPxW));
-    clone.setAttribute("height", String(outPxH));
-    const svgData = new XMLSerializer().serializeToString(clone);
-    const blob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => {
-      const w = img.naturalWidth || outPxW;
-      const h = img.naturalHeight || outPxH;
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        const a = document.createElement("a");
-        const baseName =
-          (config.meta?.title ?? "").trim().replace(/[/\\?%*:|"]/g, "_") || "orchestra";
-        const datePart = config.meta?.updatedAt?.slice(0, 10) ?? "export";
-        a.download = `${baseName}-${datePart}.png`;
-        a.href = canvas.toDataURL("image/png");
-        a.click();
-      }
-      URL.revokeObjectURL(url);
-    };
-    img.src = url;
+    exportCanvasPng(svg, getExportBounds(), {
+      title: config.meta?.title,
+      updatedAt: config.meta?.updatedAt,
+    });
   }, [config.meta?.updatedAt, config.meta?.title, getExportBounds]);
 
   const handleExportSvg = useCallback(() => {
     const svg = svgRef.current;
     if (!svg) return;
-    const { exportMinX, exportMinY, exportW, exportH } = getExportBounds();
-    const clone = svg.cloneNode(true) as SVGElement;
-    clone.setAttribute("viewBox", `${exportMinX} ${exportMinY} ${exportW} ${exportH}`);
-    clone.removeAttribute("style");
-    clone.setAttribute("width", String(Math.round(exportW * 100)));
-    clone.setAttribute("height", String(Math.round(exportH * 100)));
-    const svgData = new XMLSerializer().serializeToString(clone);
-    const blob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    const baseName =
-      (config.meta?.title ?? "").trim().replace(/[/\\?%*:|"]/g, "_") || "orchestra";
-    const datePart = config.meta?.updatedAt?.slice(0, 10) ?? "export";
-    a.download = `${baseName}-${datePart}.svg`;
-    a.href = url;
-    a.click();
-    URL.revokeObjectURL(url);
+    exportCanvasSvg(svg, getExportBounds(), {
+      title: config.meta?.title,
+      updatedAt: config.meta?.updatedAt,
+    });
   }, [config.meta?.updatedAt, config.meta?.title, getExportBounds]);
 
   const handleExportPdf = useCallback(async () => {
     const svg = svgRef.current;
     if (!svg) return;
-    const { exportMinX, exportMinY, exportW, exportH } = getExportBounds();
-    const outPxW = 3200;
-    const outPxH = Math.max(1, Math.round((outPxW / exportW) * exportH));
-    const clone = svg.cloneNode(true) as SVGElement;
-    clone.setAttribute("viewBox", `${exportMinX} ${exportMinY} ${exportW} ${exportH}`);
-    clone.removeAttribute("style");
-    clone.setAttribute("width", String(outPxW));
-    clone.setAttribute("height", String(outPxH));
-    const svgData = new XMLSerializer().serializeToString(clone);
-    const blob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = async () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = outPxW;
-      canvas.height = outPxH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        URL.revokeObjectURL(url);
-        return;
-      }
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, outPxW, outPxH);
-      ctx.drawImage(img, 0, 0, outPxW, outPxH);
-      const imageData = canvas.toDataURL("image/png");
-      const { jsPDF } = await import("jspdf");
-      const orientation = outPxW >= outPxH ? "l" : "p";
-      const doc = new jsPDF({ orientation, unit: "px", format: [outPxW, outPxH] });
-      doc.addImage(imageData, "PNG", 0, 0, outPxW, outPxH);
-      const baseName =
-        (config.meta?.title ?? "").trim().replace(/[/\\?%*:|"]/g, "_") || "orchestra";
-      const datePart = config.meta?.updatedAt?.slice(0, 10) ?? "export";
-      doc.save(`${baseName}-${datePart}.pdf`);
-      URL.revokeObjectURL(url);
-    };
-    img.src = url;
+    await exportCanvasPdf(svg, getExportBounds(), {
+      title: config.meta?.title,
+      updatedAt: config.meta?.updatedAt,
+    });
   }, [config.meta?.updatedAt, config.meta?.title, getExportBounds]);
 
   useEffect(() => {
@@ -1526,6 +1184,17 @@ export default function OrchestraCanvas({
             −
           </button>
         </div>
+        {longPressTooltip && (
+          <div
+            className="pointer-events-none absolute z-30 max-w-[220px] rounded-md bg-zinc-900/90 px-2 py-1.5 text-[11px] leading-snug whitespace-pre-line text-white shadow"
+            style={{
+              left: longPressTooltip.x + 12,
+              top: longPressTooltip.y + 12,
+            }}
+          >
+            {longPressTooltip.text}
+          </div>
+        )}
         <svg
           ref={svgRef}
           viewBox={`${viewX} ${viewY} ${viewW} ${viewH}`}
