@@ -1,36 +1,134 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Orchestra Setting App（オーケストラ・セッティング表）
 
-## Getting Started
+コンサートのステージ上で、椅子・譜面台・指揮台の配置図を作る Web アプリです。
 
-First, run the development server:
+ブラウザだけで動き、データは **この PC のブラウザ内（localStorage）** に保存されます。サーバーへの自動アップロードはありません。
+
+---
+
+## create-next-app とは？
+
+[Next.js](https://nextjs.org) という Web アプリ用フレームワークの公式スターターです。`npx create-next-app` でプロジェクトを作ると、最初から入っている説明文がこの README の「テンプレート」でした。
+
+つまり以前の README は **このアプリの説明ではなく、Next.js の使い方サンプル** でした。本ファイルはアプリ本体向けに書き直したものです。
+
+---
+
+## 必要なもの
+
+- [Node.js](https://nodejs.org/)（推奨: 現状動作確認済みは v24 系）
+- npm（Node に同梱）
+
+## 起動方法
 
 ```bash
+cd /Users/User/Desktop/setting-app
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+ブラウザで [http://localhost:3000](http://localhost:3000) を開きます。
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+| コマンド | 用途 |
+|----------|------|
+| `npm run dev` | 開発サーバー |
+| `npm run build` | 本番ビルド |
+| `npm run start` | ビルド後の本番起動 |
+| `npm run lint` | ESLint |
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+---
 
-## Learn More
+## 画面の流れ
 
-To learn more about Next.js, take a look at the following resources:
+1. **ダッシュボード** … 保存済みファイルの一覧・新規作成・JSON の読み込み
+2. **セットアップ** … 弦・管のガイドやステージ枠など、骨組みの設定
+3. **エディタ** … キャンバス上で椅子などを配置・編集・書き出し
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+既存ファイルを開くと、セットアップを飛ばしてエディタに入ります。
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+---
 
-## Deploy on Vercel
+## データの保存について（重要）
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+| 項目 | 内容 |
+|------|------|
+| 保存場所 | ブラウザの localStorage |
+| キー（複数） | `orchestra-setting-configs-v2` |
+| キー（互換・単一） | `orchestra-setting-config` |
+| プロジェクトフォルダ内 | セッティング表の中身は **入りません** |
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+そのため:
+
+- ブラウザやプロファイルを変えると、一覧は空に見えます
+- 重要な配置は **JSON をダウンロード**してバックアップしてください
+- Git / GitHub にはソースコードだけが載り、あなたの配置データは載りません
+
+### バックアップ・共有
+
+- ダッシュボードまたはエディタから **JSON をダウンロード**
+- 「他の端末へ送信」でリンクをコピー（`#import=...`）。相手がその URL を開くと取り込めます
+
+---
+
+## 主な機能
+
+- 6 型（ストレート / 対向）などの配置テンプレート
+- 木管レイヤー・ティンパニレイヤー
+- ステージ枠・ひな壇
+- ホール図面の重ね表示（画像 / PDF）
+- PNG / SVG / PDF への書き出し
+- Undo、パン / ズーム（ホイール・ピンチ）
+
+### 操作の目安
+
+| 環境 | 操作 |
+|------|------|
+| PC | Ctrl / Shift / Cmd を押しながら背景ドラッグ → 範囲選択。何もないところのドラッグ → パン |
+| iPad | 何もないところを長押し → 範囲選択モード。ドラッグ → パン。2 本指ピンチ → ズーム |
+
+（操作説明パネルは未実装。詳細は `FUTURE_TASKS.md`）
+
+---
+
+## 技術概要
+
+| 項目 | 内容 |
+|------|------|
+| フレームワーク | Next.js 16（App Router） |
+| UI | React 19 + Tailwind CSS 4 |
+| 言語 | TypeScript |
+| 永続化 | localStorage（クライアントのみ） |
+| 主な型 | `lib/orchestra-config.ts` の `OrchestraConfig` |
+
+ディレクトリのざっくりした役割:
+
+```
+app/           … 画面の入口（いまはほぼ / のみ）
+components/    … UI（キャンバス・パネル・ダッシュボード）
+lib/           … 型・定数・保存・図面変換
+hooks/         … 入力系フック（一部はまだキャンバスに未接続）
+public/        … 静的ファイル（PWA 用アイコンは未整備あり）
+```
+
+座標系・編集時の注意はリポジトリ直下の **`AGENTS.md`** を参照してください（人と AI 向け）。
+
+---
+
+## 既知の制限・これから
+
+段階的に直していく予定の主な点です。
+
+- [x] README / 開発ルール整備（本ファイル・`AGENTS.md`）
+- [ ] `OrchestraCanvas.tsx` の分割と `hooks/` の本接続
+- [ ] JSON 読み込み失敗時の分かりやすいエラー表示
+- [ ] ホール図面など大きなデータの容量対策
+- [ ] PWA アイコンの追加
+- [x] 未使用依存・テンプレ残骸 SVG・未参照 `seats-layout` の削除
+- [ ] 操作説明パネル（`FUTURE_TASKS.md`）
+- [ ] テストの追加
+
+---
+
+## ライセンス
+
+Private（個人利用想定）。公開範囲は GitHub リポジトリの設定に従います。
